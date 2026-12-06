@@ -1036,6 +1036,38 @@ describe('PostgreSQL backend operations', () => {
     }
   });
 
+  it('emits waiting-children when moveToWaitingChildren parks a parent', async () => {
+    const queue = `ops-${randomUUID()}`;
+    const backend = createPostgresBackend(queue, {
+      connection: { connectionString: url, schema, migrate: true },
+    });
+    try {
+      await backend.waitUntilReady();
+      const token = randomUUID();
+      const parentId = await backend.addJob(makeJob({ name: 'parent' }), '');
+      const [, claimed] = await backend.moveToActive(token);
+      expect(claimed).toBe(parentId);
+
+      await backend.addJob(
+        makeJob({ name: 'child', parent: { id: parentId, queueKey: queue } }),
+        '',
+        { parentKey: `${queue}:${parentId}` },
+      );
+      expect(await backend.moveToWaitingChildren(parentId, token)).toBe(true);
+      expect(await backend.getState(parentId)).toBe('waiting-children');
+
+      const { rows } = await pool.query<{ job_id: string; prev: string }>(
+        `SELECT data->>'jobId' AS job_id, data->>'prev' AS prev
+           FROM "${schema}".event
+          WHERE queue = $1 AND event = 'waiting-children'`,
+        [queue],
+      );
+      expect(rows).toEqual([{ job_id: parentId, prev: 'active' }]);
+    } finally {
+      await backend.close();
+    }
+  });
+
   it('fails a job and records the reason', async () => {
     const backend = newBackend();
     try {
